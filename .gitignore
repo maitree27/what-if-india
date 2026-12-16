@@ -1,0 +1,4 @@
+.env
+output/work/
+output_run.log
+__pycache__/
