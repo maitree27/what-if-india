@@ -58,20 +58,21 @@ def plan(topic):
 
 # ---------- 4. visuals ----------
 def gen_image(prompt, path, seed):
-    if os.path.exists(path) and os.path.getsize(path) > 50000: return
+    if os.path.exists(path) and os.path.getsize(path) > 15000: return
     url = IMG_API + urllib.parse.quote(f"{prompt}, {STYLE}") + f"?width={W}&height={H}&seed={seed}&nologo=true&model=flux"
     key = os.getenv("POLLINATIONS_API_KEY"); hdr = {"Authorization": f"Bearer {key}"} if key else {}
     import time
-    for attempt in range(8):
+    for attempt in range(30):
         try:
             r = requests.get(url, timeout=180, headers=hdr)
             if r.status_code == 402 or r.status_code == 429:
-                print("rate limited, waiting 46s"); time.sleep(46); continue
-            if r.ok and len(r.content) > 50000:
+                print("rate limited, waiting 46s", flush=True); time.sleep(46); continue
+            print("image", seed, r.status_code, len(r.content), flush=True)
+            if r.ok and len(r.content) > 15000 and r.content[:3] == b"\xff\xd8\xff":
                 open(path, "wb").write(r.content); return
         except Exception as e:
             print("retry image", e)
-    sys.exit("image generation failed: " + prompt)
+    print("image generation failed, will reuse another scene:", prompt, flush=True)
 
 # ---------- 5. narration with word timings ----------
 async def tts(text, mp3):
@@ -109,7 +110,9 @@ def soundtrack(path, dur, sr=44100):
         w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr); w.writeframes(st.tobytes())
 
 # ---------- 7. word-level captions (ASS) ----------
-def ts(x): return f"{int(x//3600)}:{int(x%3600//60):02d}:{x%60:05.2f}"
+def ts(x):
+    x = int(x * 100) / 100
+    return f"{int(x//3600)}:{int(x%3600//60):02d}:{x%60:05.2f}"
 def captions(words, path, dur):
     head = f"""[Script Info]
 ScriptType: v4.00+
@@ -138,7 +141,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for ci, ch in enumerate(chunks):
         end_chunk = chunks[ci+1][0][0] if ci + 1 < len(chunks) else ch[-1][1] + .4
         for i, w in enumerate(ch):
-            s = w[0]; e = ch[i+1][0] if i + 1 < len(ch) else end_chunk
+            s = w[0]; e = (ch[i+1][0] if i + 1 < len(ch) else end_chunk) - 0.02
             txt = " ".join(("{\\c&H00D7FF&\\fscx110\\fscy110}" + x[2].upper() + "{\\r}") if j == i else x[2].upper() for j, x in enumerate(ch))
             pop = "{\\fad(60,0)}" if i == 0 else ""
             ev.append(f"Dialogue: 2,{ts(s)},{ts(e)},Cap,,0,0,0,,{pop}{txt}")
@@ -155,8 +158,8 @@ def render(scenes, imgs, durs, voice, music, ass, final):
     for i, (img, d) in enumerate(zip(imgs, durs)):
         n = int(round(d * FPS)); z, x, y = moves[i % len(moves)]
         out = os.path.join(WORK, f"clip{i}.mp4"); clips.append(out)
-        vf = (f"scale={W*2}:{H*2},zoompan=z='{z}':x='{x.format(n=n)}':y='{y.format(n=n)}':d={n}:s={W}x{H}:fps={FPS},"
-              "eq=contrast=1.06:saturation=1.08,colorbalance=bs=.06:ms=.03,vignette=PI/5,"
+        vf = (f"crop=iw*0.92:ih*0.92:iw*0.04:0,scale={W*2}:{H*2},zoompan=z='{z}':x='{x.format(n=n)}':y='{y.format(n=n)}':d={n}:s={W}x{H}:fps={FPS},"
+              "eq=contrast=1.06:saturation=1.08,colorbalance=bs=.06:bm=.03,vignette=PI/5,"
               f"noise=alls=4:allf=t,format=yuv420p")
         run([F, "-y", "-loop", "1", "-i", img, "-vf", vf, "-frames:v", str(n), "-c:v", "libx264", "-preset", "fast", "-crf", "18", out])
     # chain xfade transitions
@@ -169,8 +172,8 @@ def render(scenes, imgs, durs, voice, music, ass, final):
     assp = ass.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     fc.append(f"{last}subtitles='{assp}'[vout]")
     nv = len(clips)
-    fc.append(f"[{nv}:a]adelay=350|350,volume=1.6[va];[{nv+1}:a]volume=0.55[ma];[ma][va]sidechaincompress=threshold=0.05:ratio=4[duck];"
-              f"[duck][va]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]")
+    fc.append(f"[{nv}:a]adelay=350|350,volume=1.6,asplit=2[va][vb];[{nv+1}:a]volume=0.55[ma];[ma][va]sidechaincompress=threshold=0.05:ratio=4[duck];"
+              f"[duck][vb]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]")
     run([F, "-y", *inputs, "-i", voice, "-i", music, "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
          "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", "-r", str(FPS),
          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final])
@@ -196,7 +199,10 @@ def main():
     imgs = [os.path.join(WORK, f"scene{i}.jpg") for i in range(len(scenes))]
     with ThreadPoolExecutor(6 if os.getenv('POLLINATIONS_API_KEY') else 1) as ex:
         list(ex.map(lambda i: gen_image(scenes[i]["visual"], imgs[i], 1000 + i), range(len(scenes))))
-    print("images ok")
+    ok = [p for p in imgs if os.path.exists(p)]
+    if not ok: sys.exit("no images generated")
+    imgs = [p if os.path.exists(p) else ok[i % len(ok)] for i, p in enumerate(imgs)]
+    print("images ok", flush=True)
     music = os.path.join(WORK, "music.wav"); soundtrack(music, end + 1)
     ass = os.path.join(WORK, "captions.ass"); captions(words, ass, end)
     final = os.path.join(OUT, "final.mp4")
